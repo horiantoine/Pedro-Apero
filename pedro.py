@@ -68,8 +68,9 @@ class Track:
     thumbnail: Optional[str]
     requester: str
     stream_url: Optional[str] = None
-    user_agent: Optional[str] = None
+    http_headers: Optional[dict] = None
     stream_time: float = 0.0
+    available_at: Optional[float] = None
 
 
 def esc(text: str, limit: int = 80) -> str:
@@ -109,7 +110,8 @@ def ytdl_options(**extra) -> dict:
         "socket_timeout": 15,
         "retries": 3,
         "extractor_retries": 2,
-        "source_address": "0.0.0.0",
+        "quiet": True,
+        "no_warnings": False,
     }
     if COOKIES_FILE:
         opts["cookiefile"] = COOKIES_FILE
@@ -186,7 +188,9 @@ def entry_to_track(entry: Optional[dict], requester: str, with_stream: bool = Fa
     if with_stream and entry.get("formats") and entry.get("url"):
         track.stream_url = entry["url"]
         track.user_agent = (entry.get("http_headers") or {}).get("User-Agent")
+        track.http_headers = entry.get("http_headers") or {}
         track.stream_time = time.time()
+        track.available_at = entry.get("available_at")
     return track
 
 
@@ -200,17 +204,18 @@ def info_to_tracks(info: Optional[dict], requester: str, with_stream: bool = Fal
     return ([track] if track else []), None
 
 
-async def resolve_stream(track: Track) -> tuple[str, Optional[str]]:
+async def resolve_stream(track: Track) -> str:
     if track.stream_url and time.time() - track.stream_time < STREAM_TTL:
-        return track.stream_url, track.user_agent
+        return track.stream_url
     info = await extract(track.url, noplaylist=True)
     if not info or not info.get("url"):
         raise MusicError("Flux audio introuvable.")
     track.stream_url = info["url"]
-    track.user_agent = (info.get("http_headers") or {}).get("User-Agent")
+    track.http_headers = info.get("http_headers") or {}
     track.stream_time = time.time()
+    track.available_at = info.get("available_at")
     track.duration = track.duration or info.get("duration")
-    return track.stream_url, track.user_agent
+    return track.stream_url
 
 
 async def resolve_url(url: str, requester: str):
@@ -500,10 +505,15 @@ class Player:
         return self.queue.pop(0)
 
     async def _create_source(self, track: Track) -> discord.PCMVolumeTransformer:
-        stream_url, user_agent = await resolve_stream(track)
+        stream_url = await resolve_stream(track)
+        if track.available_at:
+            delay = track.available_at - time.time()
+            if delay > 0:
+                await asyncio.sleep(delay + 0.5)
         before = FFMPEG_BEFORE
-        if user_agent:
-            before += f" -user_agent {shlex.quote(user_agent)}"
+        headers = "".join(f"{k}: {v}\r\n" for k, v in (track.http_headers or {}).items())
+        if headers:
+            before += f" -headers {shlex.quote(headers)}"
         source = discord.FFmpegPCMAudio(stream_url, before_options=before, options="-vn")
         return discord.PCMVolumeTransformer(source, volume=1.0)
 
